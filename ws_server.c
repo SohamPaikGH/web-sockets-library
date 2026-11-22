@@ -145,6 +145,7 @@ void send_close_frame(int fd) {
   send(fd, frame, sizeof(frame), MSG_DONTWAIT);
 }
 
+/* Extract substring from large string */
 void extract_field_from_request(char *field, const char *haystack, const char *needle) {
 
   /* Retrieve the location of the needle in the haystack */
@@ -191,58 +192,83 @@ void handleHTTPRequest(int fd) {
 
   // Read the HTTP request from the client
   size_t bytes_read;
+
+  /* Start timer */
   timespec_get(&start, TIME_UTC);
   while ((bytes_read = read(fd, &newChar, 1))) {
+    /* If the buffer has been filled, stop reading */
     if (length >= BUFFER_SIZE) {
       fprintf(stderr, "ERROR: Packet too large\n");
       exit(-1); 
       break;
     }
 
+    /* Write character to buffer */
     buffer[length++] = newChar;
     fprintf(stdout, "%c", newChar);
 
+    /* Stop reading if you reach end of HTTP packet */
     if (length >= 4 && buffer[length - 1] == '\n' && buffer[length - 2] == '\r'
       && buffer[length - 3] == '\n' && buffer[length - 4] == '\r') {
       break;
     }
   }
 
+  /* Stop timer */
   timespec_get(&end, TIME_UTC);
 
+  /* Calculate time elapsed */
   long double time_elapsed = (long double) (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1000000000.0;
   fprintf(stderr, "Total Time Taken: %Lf\n", time_elapsed);
 
   puts("END REACHED");
   // fprintf(stdout, "Buffer: %s", buffer);
+  
+  /* GET request found */
   if (strstr(buffer, "GET")) {
     gotGet = true;
   }
 
+  /* Host name received */
   if (strstr(buffer, "Host:")) {
     gotHost = true;
   }
 
+  /* Upgrade field received */
   if (strstr(buffer, "Upgrade:")) {
     gotUpgrade = true;
   }
 
+  /* Connection type received */
   if (strstr(buffer, "Connection:")) {
     gotConnection = true;
   }
 
+  /* WebSocket key received */
   if (strstr(buffer, "Sec-WebSocket-Key:")) {
     gotKey = true;
   }
 
+  /* WebSocket version received */
   if (strstr(buffer, "Sec-WebSocket-Version:")) {
     gotVersion = true;
   }
 
+  /* WebSocket Extensions field received */
   if (strstr(buffer, "Sec-WebSocket-Extensions:")) {
     gotExtensions = true;
   }
 
+  /*
+   * If you got the host name, 
+   * upgrade field,
+   * connection type,
+   * WebSocket key,
+   * WebSocket version,
+   * and WebSocket extensions field,
+   * extract the WebSocket key from the HTTP packet and initiate the
+   * server side handshake 
+   */
   if (gotHost && gotUpgrade && gotConnection && gotKey && gotVersion && gotExtensions) {
     fprintf(stderr, "Got all fields\n");
     extract_field_from_request(client_key, buffer, "Sec-WebSocket-Key:");
@@ -272,6 +298,7 @@ void handleWSFrame(int fd) {
 
 }
 
+/* Get the session information for socket connection passed in */
 client_session_t *get_session(int fd) {
   client_session_t *session = NULL;
   for (int i = 0; i < nsessions; i++) {
@@ -281,6 +308,7 @@ client_session_t *get_session(int fd) {
     }
   }
 
+  /* Return error if session was not found */
   if (!session) {
     perror("FATAL: No session found\n");
     exit(-1);
@@ -290,7 +318,7 @@ client_session_t *get_session(int fd) {
 }
 
 int main() {
-  /* Allocate heap memory for global arrays */
+  /* Allocate heap memory for global arrays for storing session information and client sockets */
   sessions = (client_session_t *) malloc(sizeof(client_session_t) * MAX_SESSIONS);
   fds = (struct pollfd *) malloc(sizeof(struct pollfd) * MAX_SESSIONS);
 
@@ -301,6 +329,7 @@ int main() {
     fds[i].revents = 0;
   }
 
+  /* Set server port, queue length, and TCP/IP connection */
   int port = 1025;
   int queue_length = 5;
   struct sockaddr_in serverIPAddress;
@@ -309,12 +338,14 @@ int main() {
   serverIPAddress.sin_addr.s_addr = INADDR_ANY;
   serverIPAddress.sin_port = htons((u_short) port);
 
+  /* Initialize socket */
   int masterSocket = socket(PF_INET, SOCK_STREAM, 0);
   if (masterSocket < 0) {
     perror("socket");
     exit(-1);
   }
 
+  /* Set socket to bind to local IP address and port that are already in use */
   int optval = 1;
   int err = setsockopt(masterSocket, SOL_SOCKET, SO_REUSEADDR,
                        (char *) &optval, sizeof(int));
@@ -323,6 +354,7 @@ int main() {
     exit(-1);
   }
 
+  /* Assign address specified by serverIPAddress to a socket */
   int error = bind(masterSocket, (struct sockaddr *) &serverIPAddress,
                    sizeof(serverIPAddress));
   if (error) {
@@ -330,21 +362,31 @@ int main() {
     exit(-1);
   }
 
+  /* Marks the socket as a passive socket and defines the maximum length of pending connections */
   error = listen(masterSocket, queue_length);
   if (error) {
     perror("listen");
     exit(-1);
   }
 
+  /*
+   * Set the first pollfd entry to the server socket such that
+   * the OS is notified when the socket becomes readable with
+   * no output parameters
+   */
   fds[0].fd = masterSocket;
   fds[0].events = POLLIN;
   fds[0].revents = 0;
 
   while (1) {
+    /* Check if any socket connections have incoming data */
     int ready = poll(fds, MAX_SESSIONS, TIMEOUT);
     if (ready) fprintf(stderr, "%d file descriptor(s) ready\n", ready);
 
+    /* Check all session information and react to any sockets with any incoming data */
     for (int i = 0; i < MAX_SESSIONS; i++) {
+      /* If the current session's file descriptor has data to read, its recipient has closed
+       * the connection, or an error occurs, handle it */
       if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) {
         continue;
       }
@@ -352,21 +394,21 @@ int main() {
       int slaveSocket = -1;
       puts("GOT SOMETHING");
       if (fds[i].fd == masterSocket) {
-        /* New incoming connection
-         * Accept incoming connection
-         */
+        /* If there is a pending connection, accept it */
         struct sockaddr_in clientAddress;
         char clientAddress_string[INET_ADDRSTRLEN];
         int addr_len = sizeof(clientAddress);
         slaveSocket = accept(masterSocket, (struct sockaddr *) &clientAddress,
                                  (socklen_t *) &addr_len);
 
+        /* Save the client's IP address in printable form */
         if (!inet_ntop(AF_INET, &clientAddress.sin_addr, clientAddress_string, sizeof(clientAddress_string))) {
           fprintf(stderr, "Could not print client address\n");
           close(slaveSocket);
           continue;
         }
 
+        /* Print error if slaveSocket was not found */
         if (slaveSocket < 0) {
           perror("accept");
           close(slaveSocket);
