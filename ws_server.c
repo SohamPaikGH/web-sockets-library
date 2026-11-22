@@ -394,6 +394,7 @@ int main() {
       int slaveSocket = -1;
       puts("GOT SOMETHING");
       if (fds[i].fd == masterSocket) {
+        /* Run this if the current socket is the server socket */
         /* If there is a pending connection, accept it */
         struct sockaddr_in clientAddress;
         char clientAddress_string[INET_ADDRSTRLEN];
@@ -442,21 +443,32 @@ int main() {
         }
       }
       else {
+        /* Get the current socket's corresponding session information */
         client_session_t *session = get_session(fds[i].fd);
         if (session->state == STATE_OPENING) {
+          /* Print current timestamp */
           time_t now;
           time(&now);
           fprintf(stderr, "Started handling opening handshake at: %s\n", ctime(&now));
+
+          /* Handle the opening handshake */
           handleHTTPRequest(fds[i].fd);
           session->state = STATE_CLOSING;
         }
         else if (session->state == STATE_CLOSING) {
+          /* Print current timestamp */
           time_t now;
           time(&now);
           fprintf(stderr, "Started handling closing handshake at: %s\n", ctime(&now));
+
+          /* Send close frame to client */
           send_close_frame(fds[i].fd);
+
+          /* Close the client connection */
           shutdown(fds[i].fd, SHUT_RDWR);
           close(fds[i].fd);
+
+          /* Remove client's information and corresponding session information */
           fds[i].fd = -1;
           nsessions--;
         }
@@ -464,6 +476,7 @@ int main() {
     }
   }
 
+  /* Free up memory for information about sessions */
   free(sessions);
 
   return 0;
