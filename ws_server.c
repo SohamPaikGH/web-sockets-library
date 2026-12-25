@@ -20,47 +20,10 @@
 #include <stdio.h>
 #include <time.h>
 
+#include "ws_server.h"
+
 
 #define FREE(p) { free(p); p = NULL; }
-
-/* Size of Buffer Array */
-#define BUFFER_SIZE 1024
-
-/* Globally Unique ID used by WebSocket protocol, as defined in RFC 6455 */
-#define GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-/* Opcodes used by WebSockets protocol, as defined in RFC 6455 */
-#define FIN 0x80
-#define WS_OPCODE_CF 0x00
-#define WS_OPCODE_TXT 0x01
-#define WS_OPCODE_BIN 0x02
-#define WS_OPCODE_CLOSE 0x8
-#define WS_OPCODE_PING 0x9
-#define WS_OPCODE_PONG 0xA
-#define WS_FIN 0x80
-
-/* Status Codes used by WebSocket protocol, as defined in RFC 6455 */
-#define NORMAL_CLOSURE 0x03E8
-#define ENDPOINT_GOING_AWAY 0x03E9
-#define PROTOCOL_ERROR 0x03EA
-#define BAD_DATA 0x03EB
-
-/* Timeout value for poll() to ensure non-blocking IO */
-#define TIMEOUT 0
-#define MAX_SESSIONS 64
-
-/* Enum type and structure for tracking client session info */
-typedef enum {
-  STATE_OPENING,
-  STATE_STREAMING,
-  STATE_CLOSING
-} connection_state_t;
-
-typedef struct {
-  int fd;
-  connection_state_t state;
-} client_session_t;
-
 client_session_t *sessions = NULL;
 int nsessions = 0;
 
@@ -131,6 +94,18 @@ void server_side_handshake(const char *client_ws_key, int fd) {
   send(fd, server_resp, strlen(server_resp), 0);
 }
 
+/* Send generic frame */
+void send_frame(ws_frame_t response_frame) {
+  unsigned char frame[1024] = {0};
+
+  frame[0] = 0x80 | response_frame.opcode;
+  frame[1] = response_frame.payload_len;
+  memcpy(frame + 2, response_frame.masking_key, 4);
+  memcpy(frame + 6, response_frame.payload, response_frame.payload_len);
+
+  send(fd, frame, strlen(frame), MSG_DONTWAIT);
+}
+
 /* Send close frame in order to close WebSocket connection */
 void send_close_frame(int fd) {
   /* Initialize frame to 0 */
@@ -170,6 +145,9 @@ void extract_field_from_request(char *field, const char *haystack, const char *n
   field[length] = '\0';
 }
 
+/* Handles HTTP requests
+ * Used for HTTP Opening Handshake
+ */
 void handleHTTPRequest(int fd) {
   char buffer[BUFFER_SIZE + 1] = {0};
   int length = 0;
@@ -279,22 +257,107 @@ void handleHTTPRequest(int fd) {
   fprintf(stderr, "Handshake completed\n");
 }
 
+void print_payload(const char *buf, const char *masking_key, size_t buf_len) {
+  fprintf(stdout, "Printing payload\n");
+
+  for (int i = 0, j = 0; i < buf_len; i++, j = (j + 1) % 4) {
+    fprintf(stdout, "%c", buf[i] ^ masking_key[j]);
+  }
+  putchar('\n');
+}
+
+/* Read the incoming WebSocket frame */
+int read_frame(int fd, ws_frame_t *frame) {
+  fprintf(stdout, "Reading frame...\n");
+  size_t sz = 0;
+  int ret;
+  unsigned char newChar;
+  unsigned char buf[1024] = {0};
+
+  /* Read the first 6 bytes, which contain header, opcode,
+   * payload length, and masking key
+   */
+  ret = read(fd, buf, 6);
+  if (ret == -1) {
+    fprintf(stderr, "Could not read 6 bytes of frame\n");
+    return -1;
+  }
+
+  /* Update size */
+  sz += ret;
+
+  /* Extract FIN bit, opcode, MASK bit, and payload length */
+  frame->fin = buf[0] >> 7;
+  frame->opcode = buf[0] & 0x0F;
+  frame->mask = buf[1] & 0x80;
+  frame->payload_len = buf[1] & ~(1U << 7);
+  memcpy(frame->masking_key, buf + 2, 12);
+
+  fprintf(stdout, "Payload length: %llu\n", frame->payload_len);
+
+  /* Read the payload */
+  ret = read(fd, buf + 6, frame->payload_len);
+  if (ret == -1) {
+    fprintf(stderr, "Could not read %llu bytes\n", frame->payload_len);
+    return -1;
+  }
+  sz += ret;
+
+  memcpy(frame->payload, buf + 6, frame->payload_len);
+  fprintf(stdout, "Finished reading frame...\n");
+  return sz;
+}
+
+/* Handles WebSocket frames */
 void handleWSFrame(int fd) {
   char buffer[BUFFER_SIZE + 1] = {0};
-  int length = 0;
 
   size_t bytes_read;
   unsigned char newChar;
+  ws_frame_t frame = {0};
 
-  while ((bytes_read = read(fd, &newChar, 1))) {
-    if (length >= BUFFER_SIZE) {
+  /* Read frames indefinitely */
+  while ((bytes_read = read_frame(fd, &frame))) {
+    if (bytes_read > 1024) {
       fprintf(stderr, "ERROR: Exceeded buffer size\n");
       exit(-1);
       break;
     }
-    buffer[length++] = newChar;
-    fprintf(stdout, "%c", newChar);
+    else if (bytes_read < 0) {
+      fprintf(stderr, "ERROR: Could not read a byte\n");
+      exit(-1);
+      break;
+    }
+
+    /* Print the payload of the received frame */
+    print_payload(frame.payload, frame.masking_key, frame.payload_len);
+
+    /* Check opcode */
+    switch (frame.opcode) {
+      case WS_OPCODE_TXT:
+        /* Send response back */
+        fprintf(stdout, "Text Frame\n");
+        break;
+      case WS_OPCODE_BIN:
+        fprintf(stdout, "Binary Frame\n");
+        break;
+      case WS_OPCODE_CLOSE:
+        fprintf(stdout, "Close Frame\n");
+        break;
+      case WS_OPCODE_PING:
+        fprintf(stdout, "Ping Frame\n");
+        break;
+      case WS_OPCODE_PONG:
+        fprintf(stdout, "Pong Frame\n");
+        break;
+      default:
+        fprintf(stderr, "Invalid opcode\n");
+        exit(-1);
+        break;
+    }
   }
+
+  fprintf(stdout, "Got %zu bytes\n", bytes_read);
 
 }
 
@@ -381,7 +444,7 @@ int main() {
   while (1) {
     /* Check if any socket connections have incoming data */
     int ready = poll(fds, MAX_SESSIONS, TIMEOUT);
-    if (ready) fprintf(stderr, "%d file descriptor(s) ready\n", ready);
+    //if (ready) fprintf(stderr, "%d file descriptor(s) ready\n", ready);
 
     /* Check all session information and react to any sockets with any incoming data */
     for (int i = 0; i < MAX_SESSIONS; i++) {
@@ -392,7 +455,7 @@ int main() {
       }
 
       int slaveSocket = -1;
-      puts("GOT SOMETHING");
+      // puts("GOT SOMETHING");
       if (fds[i].fd == masterSocket) {
         /* Run this if the current socket is the server socket */
         /* If there is a pending connection, accept it */
@@ -453,7 +516,7 @@ int main() {
 
           /* Handle the opening handshake */
           handleHTTPRequest(fds[i].fd);
-          session->state = STATE_CLOSING;
+          session->state = STATE_STREAMING;
         }
         else if (session->state == STATE_CLOSING) {
           /* Print current timestamp */
@@ -472,12 +535,15 @@ int main() {
           fds[i].fd = -1;
           nsessions--;
         }
+        else {
+          handleWSFrame(fds[i].fd);
+        }
       }
     }
   }
 
   /* Free up memory for information about sessions */
-  free(sessions);
+  FREE(sessions);
 
   return 0;
 }

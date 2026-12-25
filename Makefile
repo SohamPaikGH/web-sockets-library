@@ -1,5 +1,5 @@
 CC=gcc
-FLAGS=-Wall -Wextra -I/opt/homebrew/opt/openssl@3/include -L/opt/homebrew/opt/openssl@3/lib -lssl -lcrypto -g -Ofast
+FLAGS=-Wall -Wextra -I/opt/homebrew/opt/openssl@3/include -L/opt/homebrew/opt/openssl@3/lib -lssl -lcrypto -g -O3 -ffast-math
 
 SERVER=ws_server
 
