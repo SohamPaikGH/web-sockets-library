@@ -17,5 +17,5 @@ async def test_send_message():
         print(f"Sending {message}")
         await ws.send(message)
         response = await ws.recv()
-        print(response, file=sys.stdout)
-        assert reply == "Hello World!"
+        print(f"Received: {response}", file=sys.stdout)
+        assert response == "Hello World!"

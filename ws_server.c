@@ -95,15 +95,31 @@ void server_side_handshake(const char *client_ws_key, int fd) {
 }
 
 /* Send generic frame */
-void send_frame(ws_frame_t response_frame) {
+void send_frame(int fd, ws_frame_t response_frame) {
+  fprintf(stdout, "Sending frame\n");
   unsigned char frame[1024] = {0};
+  size_t sz = 0;
 
-  frame[0] = 0x80 | response_frame.opcode;
-  frame[1] = response_frame.payload_len;
-  memcpy(frame + 2, response_frame.masking_key, 4);
-  memcpy(frame + 6, response_frame.payload, response_frame.payload_len);
+  frame[0] = (response_frame.fin << 7) | (response_frame.opcode & 0x0F);
+  frame[1] = (response_frame.mask << 7) | response_frame.payload_len;
 
-  send(fd, frame, strlen(frame), MSG_DONTWAIT);
+  if (response_frame.mask) {
+    memcpy(frame + 2, response_frame.masking_key, 4);
+    memcpy(frame + 6, response_frame.payload, response_frame.payload_len);
+  }
+  else {
+    memcpy(frame + 2, response_frame.payload, response_frame.payload_len);
+  }
+
+  sz = 6 + response_frame.payload_len;
+
+  for (int i = 0; i < sz; i++) {
+    fprintf(stdout, "%c", frame[i]);
+  }
+  putchar('\n');
+
+  send(fd, frame, sz, MSG_DONTWAIT);
+  fprintf(stdout, "Frame sent: %s\n", frame);
 }
 
 /* Send close frame in order to close WebSocket connection */
@@ -257,6 +273,10 @@ void handleHTTPRequest(int fd) {
   fprintf(stderr, "Handshake completed\n");
 }
 
+
+/* Print out the payload by XORing each byte of the masking key with each byte of the payload and
+ * then printing out the result
+ */
 void print_payload(const char *buf, const char *masking_key, size_t buf_len) {
   fprintf(stdout, "Printing payload\n");
 
@@ -264,6 +284,15 @@ void print_payload(const char *buf, const char *masking_key, size_t buf_len) {
     fprintf(stdout, "%c", buf[i] ^ masking_key[j]);
   }
   putchar('\n');
+}
+
+void decode_payload(const char *buf, const char *masking_key, size_t buf_len, char *decoded_payload) {
+  int i, j;
+  for (i = 0, j = 0; i < buf_len; i++, j = (j + 1) % 4) {
+    decoded_payload[i] = buf[i] ^ masking_key[j];
+  }
+  decoded_payload[i++] = 0;
+  fprintf(stdout, "Decoded payload: %s\n", decoded_payload);
 }
 
 /* Read the incoming WebSocket frame */
@@ -333,22 +362,44 @@ void handleWSFrame(int fd) {
     print_payload(frame.payload, frame.masking_key, frame.payload_len);
 
     /* Check opcode */
+    ws_frame_t response_frame = {0};
+    char decoded_payload[1024];
     switch (frame.opcode) {
       case WS_OPCODE_TXT:
         /* Send response back */
         fprintf(stdout, "Text Frame\n");
+        memset(decoded_payload, 0, 1024);
+        decode_payload(frame.payload, frame.masking_key, frame.payload_len, decoded_payload);
+        response_frame.fin = 1;
+        response_frame.opcode = WS_OPCODE_TXT;
+        response_frame.mask = 0;
+        response_frame.payload_len = frame.payload_len;
+        strncpy(response_frame.payload, decoded_payload, frame.payload_len);
+        fprintf(stdout, "Decoded payload: %s\n", response_frame.payload);
+        send_frame(fd, response_frame);
+        return;
         break;
       case WS_OPCODE_BIN:
         fprintf(stdout, "Binary Frame\n");
         break;
       case WS_OPCODE_CLOSE:
         fprintf(stdout, "Close Frame\n");
+        return;
         break;
       case WS_OPCODE_PING:
         fprintf(stdout, "Ping Frame\n");
         break;
       case WS_OPCODE_PONG:
         fprintf(stdout, "Pong Frame\n");
+        memset(decoded_payload, 0, 1024);
+        decode_payload(frame.payload, frame.masking_key, frame.payload_len, decoded_payload);
+        response_frame.fin = 1;
+        response_frame.opcode = WS_OPCODE_PONG;
+        response_frame.mask = 0;
+        response_frame.payload_len = frame.payload_len;
+        strncpy(response_frame.payload, decoded_payload, frame.payload_len);
+        fprintf(stdout, "Decoded payload: %s\n", response_frame.payload);
+        send_frame(fd, response_frame);
         break;
       default:
         fprintf(stderr, "Invalid opcode\n");
@@ -358,6 +409,7 @@ void handleWSFrame(int fd) {
   }
 
   fprintf(stdout, "Got %zu bytes\n", bytes_read);
+  if (!bytes_read) return;
 
 }
 
@@ -537,6 +589,7 @@ int main() {
         }
         else {
           handleWSFrame(fds[i].fd);
+          session->state = STATE_CLOSING;
         }
       }
     }
